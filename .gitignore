@@ -18,11 +18,26 @@ __pycache__/
 venv/
 env/
 .ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.coverage
 
 # Data & Models (do not commit)
-data/raw/
-data/processed/
-data/interim/
+**/data/raw/
+**/data/processed/
+**/data/interim/
+*.wav
+*.m4a
+*.caf
+*.mp3
+*.flac
+*.aac
+*.edf
+*.rml
+*.sqlite*
+*.db
+*.npz
+*.npy
 *.mlmodel
 *.mlpackage
 *.mlmodelc
