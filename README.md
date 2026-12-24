@@ -29,15 +29,31 @@
 
 ---
 
+## Setup
+
+[uv](https://docs.astral.sh/uv/) 필요. Python 3.11 은 uv 가 받는다.
+
+```bash
+make setup   # git hook 연결, training/.venv 생성 (약 930MB)
+make test    # CoreML 변환·예측, wav 읽기
+make check   # lock 일치, ruff, test
+```
+
+노트북 패키지는 따로 설치한다: `cd training && uv sync --group notebook`
+
+torch 는 2.7.x 로 고정했다. 2.16 에서는 `torch.jit.trace` 와 `torchaudio.load` 가 실패한다.
+
+---
+
 ## 기술 스택
 
 **모델 아키텍처**
-- 백본: **PANN CNN14** (AudioSet 사전학습). wav2vec2/AST는 80M+ 파라미터로 야간 추론 발열·배터리 부담. PANN은 양자화 후 ~20MB, coremltools 8.x 변환 안정적.
+- 백본: **PANN CNN14** (AudioSet 사전학습), 크기 때문에 **재검토 중**. 80,753,615 파라미터라 가중치만 int8 약 81MB, 4bit 약 40MB다. 같은 논문의 CNN10은 5,219,279, MobileNetV1은 4,796,303 파라미터 ([PANNs, arXiv 1912.10211](https://arxiv.org/abs/1912.10211)). 변환은 coremltools 9.x.
 - 보조: 1D CNN (10초 윈도우 호흡 정지 검출, 5MB).
 
 **데이터셋**
 - 사전학습: AudioSet snoring/breathing 카테고리(~4시간) + ESC-50(환경음 negative).
-- Fine-tune 1차: **PSG-Audio** (PhysioNet, 287명 PSG 동기 오디오, CC-BY) — 코골이·무호흡 라벨 신뢰도 최고.
+- Fine-tune 1차: **PSG-Audio** (Science Data Bank, [doi 10.11922/sciencedb.00345](https://doi.org/10.11922/sciencedb.00345) V3, CC BY 4.0) — PSG와 동기 녹음된 오디오. 전체 986GB(918GiB) / 2,851 파일. 환자 수는 배포 설명문에 212명, V3 `APNEA_RML` 폴더의 라벨 파일은 287개로 서로 다르다.
 - Fine-tune 2차: SHHS의 호흡 이벤트 어노테이션 (오디오 없음, 시간 분포 prior로만).
 - DREAMS Apnea는 신호 위주, MVP 제외.
 
@@ -49,10 +65,10 @@
 
 ## 자가학습 루프
 
-CoreML `MLUpdateTask`는 마지막 fully-connected 레이어 또는 k-NN classifier head만 업데이트 가능 → **2계층 구조**.
+CoreML `MLUpdateTask`는 neuralnetwork 형식의 convolution·fully-connected 레이어와 k-NN 분류기를 업데이트할 수 있고, mlprogram 형식은 업데이트할 수 없다 → 백본과 head를 별도 모델로 내보내는 **2계층 구조**.
 
 1. **Frozen PANN backbone** — 임베딩 추출만, 고정.
-2. **Personal head** — 작은 MLP 또는 prototype 분류기, on-device로 매일 점진 업데이트.
+2. **Personal head** — 작은 MLP 또는 prototype 분류기, on-device로 매일 점진 업데이트. `convert_to="neuralnetwork"`로 변환한 별도 모델.
 
 **데이터 흐름**
 1. 야간: AVAudioEngine 16kHz 모노 녹음 → 30초 청크 → on-device PANN 추론 → 이벤트 후보 + 임베딩 저장. **원음은 암호화 후 7일 자동 삭제**, 임베딩만 영구 보존.
@@ -70,7 +86,7 @@ CoreML `MLUpdateTask`는 마지막 fully-connected 레이어 또는 k-NN classif
 
 | 주차 | 작업 | 검증 |
 |---|---|---|
-| W1-2 | PSG-Audio 다운로드, 라벨 EDA, 30초 윈도우 분할 파이프라인 | 데이터 통계 노트북 |
+| W1-2 | PSG-Audio 환자 일부만 받아 마이크 채널만 추출, 라벨 EDA, 30초 윈도우 분할 파이프라인 | 데이터 통계 노트북 |
 | W3-4 | PANN fine-tune 1차 (코골이 binary) | holdout F1 ≥ 0.85 |
 | W5 | 무호흡 1D CNN 학습, AHI 회귀 | AHI MAE ≤ 5 |
 | W6 | coremltools 변환 + int8 양자화, iPhone 추론 벤치 | 30초 청크 < 200ms, RAM < 150MB |
@@ -122,9 +138,17 @@ CoreML `MLUpdateTask`는 마지막 fully-connected 레이어 또는 k-NN classif
 
 ## 디렉토리 구조 (계획)
 
+지금 있는 파일은 `Makefile`, `.githooks/`, `training/pyproject.toml`, `training/uv.lock`, `training/tests/` 이고 나머지는 계획이다.
+
 ```
 SleepApnea/
+├── Makefile
+├── .githooks/                         # 비밀정보·음성·건강 데이터 커밋 차단
 ├── training/
+│   ├── pyproject.toml
+│   ├── uv.lock
+│   ├── tests/
+│   │   └── test_toolchain.py          # CoreML 변환·예측, wav 읽기
 │   ├── data/
 │   │   ├── psg_audio_loader.py        # PSG-Audio 라벨 파싱 + 30초 윈도우 분할
 │   │   └── audioset_filter.py         # AudioSet snoring/breathing 필터링
@@ -159,9 +183,9 @@ SleepApnea/
 ## Verification
 
 **모델 단계 (W1–W6)**
-- `pytest training/tests/` — 데이터 로더·전처리 단위 테스트
+- `make test` — 지금은 변환 도구 테스트만 있다. 데이터 로더·전처리 테스트는 구현할 때 추가
 - W&B 대시보드에서 코골이 F1, 무호흡 recall, AHI MAE 추이
-- coremltools 변환 후 `xcrun coremlcompiler` 검증 + iPhone 13에서 30초 청크 추론 시간 측정
+- coremltools 변환 후 `xcrun coremlcompiler` 검증(Xcode 전체 설치 필요, CommandLineTools 에는 없음) + iPhone 13에서 30초 청크 추론 시간 측정
 
 **앱 단계 (W7–W10)**
 - 본인 침실에서 7일 연속 야간 녹음 무중단 (백그라운드 녹음 안정성)
