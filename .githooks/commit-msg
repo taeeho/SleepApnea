@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# commit-msg — 커밋 메시지에 AI 흔적(Co-Authored-By: Claude/GPT/Codex, Generated with …)이 있으면 막는다.
-# 사람 계정만 contributor 로 남기기 위한 불변식(글로벌 CLAUDE.md §8). --no-verify 로 우회하지 않는다.
-if grep -iqE 'co-authored-by:.*(claude|anthropic|gpt|openai|codex|gemini)|generated with \[?claude|🤖 generated' "$1"; then
-  echo "[commit-msg] AI 흔적이 있는 커밋 메시지는 막습니다 — 해당 줄을 지우고 다시 커밋하세요." >&2
+# commit-msg (개인 repo 표준 v2) — AI 흔적 trailer 와 사용자 noreply 가 아닌 author/committer 를 막는다.
+# 저장소에는 사람 계정만 남긴다 (글로벌 CLAUDE.md §8). --no-verify 로 우회하지 않는다.
+export LC_ALL=C   # 깨진 바이트가 섞인 메시지에서도 sed·grep 이 멈추지 않게
+OK_EMAIL="219957865+taeeho@users.noreply.github.com"
+# 줄 머리의 trailer·footer 만 본다 — 본문에서 'Co-authored-by: Claude' 를 언급하는 것은 막지 않는다. pre-push 와 같은 식.
+AI='^[[:space:]]*(co-authored-by:.*|(🤖[[:space:]]*)?generated (with|by) \[?)(claude|anthropic|codex|chatgpt|gpt|openai|gemini)|🤖[[:space:]]*generated'
+
+# git commit -v 가 붙이는 가위 줄(# 와 대시 24개씩) 아래 diff 와 # 주석 줄은 메시지가 아니다.
+if sed '/^. -\{24\} >8 -\{24\}$/,$d' "$1" | grep -av '^#' | grep -aiqE "$AI"; then
+  echo "[commit-msg] AI 흔적이 있는 커밋 메시지다. 해당 줄을 지우고 다시 커밋하라." >&2
   exit 1
 fi
-email=$(git config user.email)
-if [ "$email" != "219957865+taeeho@users.noreply.github.com" ]; then
-  echo "[commit-msg] user.email 이 사용자 noreply 가 아닙니다: $email" >&2
-  echo "  git config user.name taeeho && git config user.email 219957865+taeeho@users.noreply.github.com" >&2
-  exit 1
-fi
+for who in AUTHOR COMMITTER; do
+  ident=$(git var "GIT_${who}_IDENT") || { echo "[commit-msg] $who 신원을 읽지 못했다." >&2; exit 1; }
+  case "$ident" in
+    *"<$OK_EMAIL>"*) ;;
+    *) echo "[commit-msg] $who 가 사용자 noreply 가 아니다: ${ident%%>*}>" >&2
+       echo "  git config user.name taeeho && git config user.email $OK_EMAIL" >&2
+       exit 1 ;;
+  esac
+done
 exit 0

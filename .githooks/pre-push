@@ -1,56 +1,78 @@
 #!/usr/bin/env bash
-# pre-push — AGENTS.md 가 적어 둔 불변식을 훅으로 강제한다 (2026-09-28, 문서만 있고 검사가 없던 것).
-#  1. Codex 등 에이전트(write 모드)의 직접 push 차단.
-#  2. push 되는 커밋의 author/committer 가 사용자 계정(taeeho noreply)뿐인지.
-#  3. 커밋 메시지에 AI 흔적(Co-Authored-By: Claude/GPT/Codex, Generated with …)이 없는지.
-#  4. push 되는 diff 에 비밀값 패턴(키움 appkey/secret, Discord 토큰, 개인키, .env 파일)이 없는지.
-# 어느 하나라도 걸리면 push 를 막는다. 훅은 --no-verify 로 건너뛸 수 있으므로, 그 옵션은 쓰지 않는다
-# (글로벌 규칙 · AGENTS.md).
-set -u
-if [ -n "${CODEX_SANDBOX:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${CODEX_CI:-}" ]; then
-  echo "[pre-push] 에이전트(Codex)의 push가 차단되었습니다. 터미널에서 직접 실행하세요: git push" >&2
+# pre-push (개인 repo 표준 v2) — push 되는 커밋마다 신원·AI trailer·.env·비밀값을 다시 본다.
+# 커밋 훅을 거치지 않은 커밋(--no-verify, hook 을 안 켠 clone, rebase)이 마지막으로 걸리는 자리다.
+# 비밀값은 형태만으로 확실한 것만 본다 — 첫 push 는 이력 전체를 보므로 이름=값 추측을 넣으면 정상 push 가 막힌다.
+# --no-verify 로 건너뛰지 않는다. 원본: ~/projects/personal/reports/2026-12-24-sweep/tools/githooks
+set -uo pipefail
+export LC_ALL=C
+
+# Codex 의 push 는 막는다 (Claude 는 신원 확인 뒤 push 한다 — 글로벌 규칙).
+if [ -n "${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]; then
+  echo "[pre-push] Codex 의 push 는 막는다. 사용자 터미널에서 git push 하라." >&2
   exit 1
 fi
 
-ALLOWED_EMAIL="219957865+taeeho@users.noreply.github.com"
-ZERO=0000000000000000000000000000000000000000
+OK_EMAIL="219957865+taeeho@users.noreply.github.com"
+AI='^[[:space:]]*(co-authored-by:.*|(🤖[[:space:]]*)?generated (with|by) \[?)(claude|anthropic|codex|chatgpt|gpt|openai|gemini)|🤖[[:space:]]*generated'
+# 형태만으로 확실한 비밀값. 키움·Discord·Wallga 변수와 키움 JSON(appkey, secretkey)은 값에 숫자가 있어야 한다
+# (your_app_key_here 같은 예시 제외).
+HARD='-----BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}'
+DISCORD='[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}'
+VARS="(KIWOOM_APP_(KEY|SECRET)|KIWOOM_SECRET_KEY|DISCORD_BOT_TOKEN|WALLGA_API_TOKEN)[\"']?[[:space:]]*[=:][[:space:]]*[\"']?[A-Za-z0-9+/_-]{12,}|[\"'](appkey|secretkey)[\"'][[:space:]]*:[[:space:]]*[\"'][A-Za-z0-9+/_-]{16,}"
+remote="${1:-origin}"
+TMPF=$(mktemp) || { echo "[pre-push] push 를 멈췄다. 임시 파일을 만들지 못했다." >&2; exit 1; }
+trap 'rm -f "$TMPF" "$TMPF.loc" "$TMPF.pre" "$TMPF.dot"' EXIT
 fail=0
+stop() { echo "[pre-push] $1" >&2; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -10 | sed 's/^/  /' >&2; fail=1; }
 
-while read -r local_ref local_sha remote_ref remote_sha; do
-  [ "$local_sha" = "$ZERO" ] && continue                     # 브랜치 삭제
-  if [ "$remote_sha" = "$ZERO" ]; then
-    range="$local_sha --not --remotes"                        # 새 브랜치: 원격에 없는 커밋만
-  else
-    range="$remote_sha..$local_sha"
-  fi
+while read -r _ local_sha _ remote_sha; do
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac               # 브랜치 삭제
+  case "$remote_sha" in
+    *[!0]*) if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+              stop "원격 커밋 ${remote_sha:0:12} 이 로컬에 없어 검사할 수 없다. git fetch 뒤 다시 push 하라."; continue
+            fi
+            range=("$remote_sha..$local_sha") ;;
+    *)      range=("$local_sha" --not --remotes="$remote") ;;     # 새 브랜치·첫 push: 이 원격에 없는 커밋 전부
+  esac
 
-  bad_ident=$(git log --format='%h %ae|%ce' $range | awk -F'[ |]' -v ok="$ALLOWED_EMAIL" '$2!=ok || $3!=ok')
-  if [ -n "$bad_ident" ]; then
-    echo "[pre-push] 사용자 계정이 아닌 author/committer 커밋:" >&2; echo "$bad_ident" >&2; fail=1
-  fi
+  bad=$(git log --no-show-signature --format='%h %ae %ce' "${range[@]}" | awk -v ok="$OK_EMAIL" '$2 != ok || $3 != ok') \
+    || { stop "커밋 목록을 읽지 못했다."; continue; }
+  [ -n "$bad" ] && stop "사용자 계정이 아닌 author/committer:" "$bad"
 
-  bad_msg=$(git log --format='%h %B' $range | grep -inE 'co-authored-by:.*(claude|anthropic|gpt|openai|codex)|generated with \[?claude|🤖 generated' || true)
-  if [ -n "$bad_msg" ]; then
-    echo "[pre-push] 커밋 메시지에 AI 흔적:" >&2; echo "$bad_msg" >&2; fail=1
-  fi
+  # 메시지 줄마다 검사하고 끝에 커밋 해시를 붙여 알린다 (\001 줄 = 커밋 경계).
+  bad=$(git log --no-show-signature --format='%x01%h%n%B' "${range[@]}" \
+        | awk 'substr($0, 1, 1) == "\001" { c = substr($0, 2); next } { print $0 "  (" c ")" }' | grep -aiE "$AI")
+  [ -n "$bad" ] && stop "커밋 메시지에 AI 흔적:" "$bad"
 
-  if [ "$remote_sha" = "$ZERO" ]; then
-    base=$(git merge-base "$local_sha" origin/main 2>/dev/null || true)
-  else
-    base=$remote_sha
-  fi
-  if [ -n "$base" ]; then
-    env_files=$(git diff --name-only "$base" "$local_sha" | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$' || true)
-    if [ -n "$env_files" ]; then
-      echo "[pre-push] .env 파일이 push 에 포함됨: $env_files" >&2; fail=1
-    fi
-    secrets=$(git diff "$base" "$local_sha" -- . ':!*.md' ':!tests/*' | grep -E '^\+' | grep -nE -e \
-      '-----BEGIN [A-Z ]*PRIVATE KEY-----|[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|(KIWOOM_APP_(KEY|SECRET)|DISCORD_BOT_TOKEN|WALLGA_API_TOKEN)=[A-Za-z0-9+/_-]{12,}' || true)
-    if [ -n "$secrets" ]; then
-      echo "[pre-push] 비밀값으로 보이는 추가 라인:" >&2; echo "$secrets" | cut -c1-120 >&2; fail=1
-    fi
-  fi
+  # merge 는 기본으로 diff 를 내지 않고 사용자 설정(log.diffMerges, log.showRoot)도 탄다 — 부모마다, 최초 커밋까지 비교하게 고정한다.
+  bad=$(git log --root --diff-merges=separate --format= --name-only -z --diff-filter=ACMRT "${range[@]}" | tr '\000' '\n' \
+        | grep -aE '(^|/)\.env(\..+)?$' | grep -avE '(^|/)\.env\.example$' | sort -u)
+  [ -n "$bad" ] && stop ".env 파일이 들어 있다:" "$bad"
+
+  # 끝 상태끼리 비교하면 넣었다 지운 값을 놓친다 — 커밋마다 추가된 줄을 본다. 값은 가리고 커밋·파일만 알린다.
+  # 바이너리(이미지 등)는 git 판정대로 건너뛴다 — 글자로 읽으면 이미지가 많은 push 가 수십 초 걸린다.
+  git -c core.quotePath=false log -p --root --diff-merges=separate --format='commit %h' --no-color --no-ext-diff --no-textconv \
+      -U0 --diff-filter=ACMRT --src-prefix=a/ --dst-prefix=b/ "${range[@]}" | tr -d '\000' \
+    | awk -v loc="$TMPF.loc" '
+        /^commit [0-9a-f]+$/ { c = $2; head = 1; next }
+        /^diff --git /       { head = 1; next }
+        head && /^\+\+\+ /   { f = substr($0, 7); sub(/\t$/, "", f); next }
+        /^@@ /               { head = 0; next }
+        !head && /^\+/       { print substr($0, 2); print c " " f > loc }' > "$TMPF" \
+    && : >> "$TMPF.loc" || { stop "추가된 줄을 읽지 못했다."; continue; }
+  # BSD grep 은 긴 정규식이 느리다 — 고정 문자열(Discord 는 가운데 '.6자.')로 후보 줄('줄번호:내용')을 먼저 거른다.
+  grep -anF -e 'PRIVATE KEY' -e AKIA -e ghp_ -e gho_ -e ghu_ -e ghs_ -e ghr_ -e github_pat_ -e sk- -e xox -e AIza \
+      -e KIWOOM_ -e DISCORD_BOT_TOKEN -e WALLGA_API_TOKEN -e appkey -e secretkey "$TMPF" > "$TMPF.pre"
+  [ $? -le 1 ] || { stop "추가된 줄을 검사하지 못했다."; continue; }
+  grep -anE -e '\.[A-Za-z0-9_-]{6}\.' "$TMPF" > "$TMPF.dot"
+  [ $? -le 1 ] || { stop "추가된 줄을 검사하지 못했다."; continue; }
+  bad=$( { grep -aE -e "$DISCORD" "$TMPF.dot" | cut -d: -f1
+           grep -aE -e "$HARD" "$TMPF.pre" | cut -d: -f1
+           grep -anoE -e "$VARS" "$TMPF.pre" | awk 'NR == FNR { n = $0; sub(/:.*/, "", n); at[FNR] = n; next }
+             { m = $0; sub(/:.*/, "", m); v = substr($0, length(m) + 2); sub(/^[^=:]*[=:]/, "", v); if (v ~ /[0-9]/) print at[m] }' "$TMPF.pre" -
+         } | sort -nu | awk 'NR == FNR { at[NR] = $0; next } { print at[$1] }' "$TMPF.loc" - | sort -u)
+  [ -n "$bad" ] && stop "비밀값으로 보이는 추가 줄이 있다 (커밋 파일, 값은 가림):" "$bad"
 done
 
-[ "$fail" -eq 0 ] || { echo "[pre-push] push 중단. 원인을 고친 뒤 다시 push 하세요." >&2; exit 1; }
+[ "$fail" -eq 0 ] || { echo "[pre-push] push 를 멈췄다. 원인을 고친 뒤 다시 push 하라." >&2; exit 1; }
 exit 0

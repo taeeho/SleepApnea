@@ -1,5 +1,142 @@
-#!/bin/bash
-# 음성·건강 데이터 커밋 차단. SKIP_SECRETS 로도 우회되지 않게 맨 앞에 둔다.
+#!/usr/bin/env bash
+# pre-commit (개인 repo 표준 v2) — 스테이징된 추가 줄의 비밀값과 .env 파일을 커밋 전에 막는다.
+#   SKIP_SECRETS=1 git commit ...  비밀값 내용 검사만 건너뛴다(오탐일 때). .env 파일 검사는 남는다.
+#   pre-commit --scan <파일>        파일 내용을 같은 규칙으로 검사한다. 걸리면 exit 1.
+# 내용으로 스캐너를 끄는 예외 주석은 두지 않는다 — 그게 곧 구멍이다. 테스트용 값은 런타임에 조립한다.
+# 원본: ~/projects/personal/reports/2026-12-24-sweep/tools/githooks. repo 고유 검사는 맨 아래 칸에 둔다.
+set -uo pipefail          # 검사 도중 무엇이든 실패하면 통과가 아니라 차단
+export LC_ALL=C           # 한글·깨진 바이트가 섞여도 grep·awk 가 멈추지 않게
+
+Q="\"'"
+# 형태만으로 비밀값인 것 (대소문자 구분). Discord 봇 토큰은 앞머리가 없어 따로 둔다.
+TOKENS='AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|sb_secret_[A-Za-z0-9_-]{16,}|discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY'
+DISCORD='[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}'
+# 접속 문자열 속 비밀번호. $ < { * 로 시작하면 변수·자리표시자다.
+URLCRED='[A-Za-z][A-Za-z0-9+.-]*://[^:/?#[:space:]@]+:[^$<{*/?#[:space:]@][^/?#[:space:]@]{5,}@'
+# 이름 = 값. KIWOOM_APP_KEY=, "appkey": "...", api_key: str = "..." 처럼 이름 안에 든 것도 잡는다.
+KEYS='(password|passwd|pwd|secret|token|(api|app|access|secret|service|private)[_-]?key)'
+QV='A-Za-z0-9_./+=!@#$%^&*~?:;,|-'                      # 따옴표 안 값에 올 수 있는 글자
+QUOTED="${KEYS}[${Q}]?[[:space:]]*(:[]A-Za-z0-9_.|[:space:][]*)?[:=][[:space:]]*(SecretStr\\()?[${Q}][${QV}]{8,}[${Q}]"
+BARE="${KEYS}[${Q}]?[[:space:]]*[:=][[:space:]]*[A-Za-z0-9_./+-]{8,}([^A-Za-z0-9_./+-]|\$)"
+
+# BSD grep 은 긴 정규식이 느리다 — 고정 문자열(Discord 는 가운데 '.6자.')로 후보 줄만 먼저 거른 뒤 정규식을 건다.
+pre() { grep -an "$@"; [ $? -le 1 ]; }   # pre -F|-E [-i] -e 문자열... <파일> → '줄번호:내용'
+pick() {  # pick <종류> <거른 파일> <패턴> [-i] → '원래 줄번호:종류:조각'
+  grep -anoE ${4:-} -e "$3" "$2" | awk -v k="$1" 'NR == FNR { n = $0; sub(/:.*/, "", n); at[FNR] = n; next }
+    { m = $0; sub(/:.*/, "", m); print at[m] ":" k ":" substr($0, length(m) + 2) }' "$2" -
+  local s=("${PIPESTATUS[@]}")
+  [ "${s[0]}" -le 1 ] && [ "${s[1]}" -eq 0 ]
+}
+
+# 걸린 조각 중 진짜로 보이는 것만 남기고 값을 가린다.
+# 이름 = 값 과 접속 문자열은 값에 숫자가 있을 때만 막는다 — useToken(), settings.api_token,
+# your-key-here, Optional[str], password@localhost 같은 코드·자리표시자를 통과시키려고.
+judge() {
+  awk '
+    function digit(s) { return s ~ /[0-9]/ }
+    function hide(s) { return substr(s, 1, 4) "…(" length(s) "자)" }
+    {
+      n = $0; sub(/:.*/, "", n); k = substr($0, length(n) + 2, 1); f = substr($0, length(n) + 4)
+      if (k == "T") {
+        if (f ~ /^-----BEGIN /) { print n ":T:" f; next }
+        sub(/^[^A-Za-z0-9_-]/, "", f); print n ":T:" hide(f); next
+      }
+      if (k == "U") {
+        i = index(f, "://"); r = substr(f, i + 3); j = index(r, ":"); p = substr(r, j + 1); sub(/@$/, "", p)
+        if (digit(p)) print n ":U:" substr(f, 1, i + 2 + j) "****@"
+        next
+      }
+      if (k == "Q") {
+        q = substr(f, length(f), 1); v = substr(f, 1, length(f) - 1); key = v
+        sub(/.*["\047]/, "", v); key = substr(key, 1, length(key) - length(v))
+        if (digit(v) && index(v, "://") == 0) print n ":Q:" key hide(v) q
+        next
+      }
+      if (k == "B") {
+        last = substr(f, length(f), 1); v = f
+        if (last !~ /[A-Za-z0-9_.\/+-]/) { if (last == "(") next; v = substr(f, 1, length(f) - 1) }
+        match(v, /[A-Za-z0-9_.\/+-]+$/); key = substr(v, 1, RSTART - 1); v = substr(v, RSTART)
+        if (!digit(v) || v ~ /^[A-Za-z_]+\./ || v ~ /^\.\.?\//) next
+        print n ":B:" key hide(v)
+      }
+    }'
+}
+
+scan() {  # stdin 을 검사해 '줄번호:종류:가린 조각' 을 낸다. 검사 자체가 실패하면 1
+  local rc=0
+  IN=$(mktemp) || return 1
+  { tr -d '\000' > "$IN" &&
+    pre -F -e AKIA -e ghp_ -e gho_ -e ghu_ -e ghs_ -e ghr_ -e github_pat_ -e sk- -e xox -e AIza -e eyJ \
+        -e sb_secret_ -e /api/webhooks/ -e 'PRIVATE KEY' "$IN" > "$IN.t" &&
+    pre -E -e '\.[A-Za-z0-9_-]{6}\.' "$IN" > "$IN.d" &&
+    pre -F -e :// "$IN" > "$IN.u" &&
+    pre -iF -e pass -e pwd -e secret -e token -e key "$IN" > "$IN.k" &&
+    { pick T "$IN.d" "$DISCORD" && pick T "$IN.t" "$TOKENS" && pick U "$IN.u" "$URLCRED" &&
+      pick Q "$IN.k" "$QUOTED" -i && pick B "$IN.k" "$BARE" -i; } > "$IN.hits" &&
+    judge < "$IN.hits" | sort -t: -k1,1n -k2,2 -u; } || rc=1
+  rm -f "$IN" "$IN.t" "$IN.d" "$IN.u" "$IN.k" "$IN.hits"
+  return $rc
+}
+
+if [ "${1:-}" = "--scan" ]; then
+  HITS=$(scan < "$2") || { echo "[pre-commit] 검사를 끝내지 못했다: $2" >&2; exit 1; }
+  [ -z "$HITS" ] && exit 0
+  printf '%s\n' "$HITS" | sed 's/^\([0-9]*\):[A-Z]:/\1:/'
+  exit 1
+fi
+
+fail=0
+block() { echo "[pre-commit] $1" >&2; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -10 | sed 's/^/  /' >&2; fail=1; }
+
+# .env 파일. 추적 해제(삭제)와 값 없는 템플릿 .env.example 은 통과. -z: 한글·따옴표 경로도 그대로 본다.
+NAMES=$(git diff --cached --name-only -z --diff-filter=ACMRT | tr '\000' '\n') || block "스테이징 목록을 읽지 못했다"
+ENVS=$(printf '%s\n' "$NAMES" | grep -aE '(^|/)\.env(\..+)?$' | grep -avE '(^|/)\.env\.example$')
+[ -n "$ENVS" ] && block ".env 파일은 커밋하지 않는다:" "$ENVS"
+
+# 비밀값. 추가된 줄만, 사용자 git 설정(color, noprefix, 외부 diff, textconv)에 흔들리지 않게 고정한다.
+# '+++' 는 내용일 수도 있으므로 모양이 아니라 위치(@@ 앞의 파일 머리말)로 거른다. 걸린 곳은 파일:줄로 알린다.
+if [ "${SKIP_SECRETS:-}" != "1" ]; then
+  ADD=$(mktemp) || { echo "[pre-commit] 임시 파일을 만들지 못해 커밋을 막는다." >&2; exit 1; }
+  trap 'rm -f "$ADD" "$ADD.loc"' EXIT
+  # 큰 파일은 내용을 읽지 않는다 — 1MB 넘는 파일, 64KB 넘는 바이너리(이미지·압축 등). 글자로 읽으면 수십 초가 걸린다.
+  # 작은 바이너리는 --text 로 읽는다 (NUL 이 섞인 텍스트 속 토큰도 잡히게).
+  P=(); BIN=()
+  while IFS= read -r -d '' r; do
+    p=${r#*$'\t'*$'\t'}
+    [ -z "$p" ] && { IFS= read -r -d '' _; IFS= read -r -d '' p; }       # 이름 변경: 옛 이름, 새 이름
+    P+=("$p"); case "$r" in -$'\t'-$'\t'*) BIN+=(1) ;; *) BIN+=(0) ;; esac
+  done < <(git diff --cached --numstat -z --diff-filter=ACMRT)
+  EXCL=(); TXT=(); i=0
+  if [ ${#P[@]} -gt 0 ]; then
+    while IFS= read -r size; do
+      case "$size" in *[!0-9]*|'') size=0 ;; esac
+      if [ "${BIN[$i]}" = 1 ]; then [ "$size" -le 65536 ] && TXT+=(":(literal)${P[$i]}")
+      elif [ "$size" -gt 1048576 ]; then EXCL+=(":(exclude,literal)${P[$i]}"); fi
+      i=$((i + 1))
+    done < <(printf ':0:%s\n' "${P[@]}" | git cat-file --batch-check='%(objectsize)')
+  fi
+  DIFF=(git -c core.quotePath=false diff --cached --no-color --no-ext-diff --no-textconv -U0
+        --diff-filter=ACMRT --src-prefix=a/ --dst-prefix=b/)
+  { "${DIFF[@]}" -- . ${EXCL[@]+"${EXCL[@]}"} && { [ ${#TXT[@]} -eq 0 ] || "${DIFF[@]}" --text -- "${TXT[@]}"; }; } \
+    | tr -d '\000' \
+    | awk -v loc="$ADD.loc" '
+        /^diff --git /   { head = 1; next }
+        head && /^\+\+\+ / { f = substr($0, 7); sub(/\t$/, "", f); next }
+        /^@@ /           { head = 0; s = $0; sub(/^@@ -[0-9,]* \+/, "", s); sub(/[, ].*/, "", s); ln = s + 0; next }
+        head             { next }
+        /^\+/            { print substr($0, 2); print f ":" ln > loc; ln++ }' > "$ADD" \
+    && : >> "$ADD.loc" && HITS=$(scan < "$ADD") \
+    || { echo "[pre-commit] 비밀값 검사를 끝내지 못해 커밋을 막는다." >&2; exit 1; }
+  # 테스트 파일은 가짜 값을 쓰므로 이름 = 값(Q, B)은 보지 않는다. 형태 토큰(T)과 접속 문자열(U)은 본다.
+  WHERE=$(printf '%s\n' "$HITS" | awk 'NR == FNR { at[NR] = $0; next } $0 != "" {
+      n = $0; sub(/:.*/, "", n); k = substr($0, length(n) + 2, 1); w = at[n]; p = w; sub(/:[0-9]+$/, "", p)
+      if (k ~ /[QB]/ && p ~ /(^|\/)(tests?|__tests__|testdata|fixtures?)\/|(^|\/)(test_[^\/]*|conftest\.py)$|_test\.[A-Za-z0-9]+$|\.(test|spec)\.[A-Za-z0-9]+$/) next
+      print w "  " substr($0, length(n) + 4) }' "$ADD.loc" -)
+  [ -n "$WHERE" ] && block "비밀값으로 보이는 추가 줄 (오탐이면 SKIP_SECRETS=1 git commit ...):" "$WHERE"
+fi
+
+# ---- repo 고유 검사 (표준 v2 밖. 아래에 추가하고 실패하면 fail=1) ----
+# SleepApnea: 음성·건강 데이터 커밋 차단. SKIP_SECRETS 로도 우회되지 않는다.
 # -z: 한글·따옴표가 든 파일명을 git 이 따옴표로 감싸면 확장자 검사를 빠져나간다.
 HEALTH=$(git diff --cached --name-only -z --diff-filter=ACMR | tr '\0' '\n' \
          | grep -iE '\.(wav|m4a|caf|mp3|flac|aac|edf|rml|npz|npy|db|sqlite[^/.]*)$|(^|/)data/(raw|processed|interim)/')
@@ -9,46 +146,5 @@ if [ "${1:-}" != "--scan" ] && [ -n "$HEALTH" ]; then
   exit 1
 fi
 
-# 비밀정보 커밋 차단. 우회: SKIP_SECRETS=1 git commit ...
-[ "$SKIP_SECRETS" = "1" ] && exit 0
-
-Q="\"'"   # 따옴표 두 종류
-# 고정 형태 토큰
-TOKENS='AKIA[0-9A-Z]{16}|gh[posur]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY'
-# key=value 형태. 따옴표 있든 없든 잡는다 (YAML `api_key: abc123` 포함).
-KEYS='(password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token)'
-ASSIGN="${KEYS}[[:space:]]*[:=][[:space:]]*[${Q}]?[A-Za-z0-9_./+-]{8,}"
-# 접속 문자열의 userinfo 자격증명 (scheme, 사용자, 비밀번호, 호스트 형태)
-URLCRED='[a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#[:space:]@]+:[^/?#[:space:]@]{6,}@'
-PATTERNS="${TOKENS}|${ASSIGN}|${URLCRED}"
-
-# 값 자리가 '리터럴'이 아니라 '조회 코드'인 줄은 제외한다.
-# `token = os.environ.get("X")` 는 비밀을 하드코딩하지 않는 **올바른** 방식이므로 막으면 안 된다.
-# 주의: 내용으로 켜고 끄는 마커(allowlist pragma)와 다르다 — 여기 적힌 건 고정된 코드 관용구뿐.
-SAFE='os\.environ|process\.env|import\.meta\.env|Deno\.env|System\.getenv|getenv\(|ENV\[|\$\{|\$\(|os\.getenv|dotenv|secrets\.[A-Z]'
-
-# 검사 전용 모드: pre-commit --scan <파일> — 주어진 파일 내용을 검사한다 (selftest용)
-if [ "${1:-}" = "--scan" ]; then
-  grep -vEi "$SAFE" "$2" | grep -nEi "$PATTERNS" && exit 1
-  exit 0
-fi
-
-# 스테이징된 추가 라인만 검사.
-# 예외 마커(allowlist pragma)는 의도적으로 두지 않는다 — 내용으로 스캐너를 끌 수 있으면
-# 그게 곧 구멍이다. 테스트 픽스처는 selftest.sh에서 런타임에 조립해 회피한다.
-HITS=$(git diff --cached --diff-filter=ACM | grep -E '^\+' | grep -vE '^\+\+\+' \
-       | grep -vEi "$SAFE" | grep -nEi "$PATTERNS")
-if [ -n "$HITS" ]; then
-  echo "커밋 차단: 비밀정보 패턴 감지 —"
-  echo "$HITS" | head -10
-  echo "오탐이면 SKIP_SECRETS=1 로 우회."
-  exit 1
-fi
-
-# .env 류 파일 자체 차단
-STAGED_ENV=$(git diff --cached --name-only | grep -E '(^|/)\.env(\..+)?$')
-if [ -n "$STAGED_ENV" ]; then
-  echo "커밋 차단: .env 파일 스테이징됨 — $STAGED_ENV"
-  exit 1
-fi
+[ "$fail" -eq 0 ] || { echo "[pre-commit] 커밋을 멈췄다." >&2; exit 1; }
 exit 0
