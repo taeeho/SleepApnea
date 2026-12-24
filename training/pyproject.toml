@@ -1,3 +1,29 @@
+[project]
+name = "sleepapnea-training"
+version = "0.1.0"
+requires-python = "==3.11.*"
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scikit-learn>=1.3,<=1.5.1",
+    "matplotlib>=3.7",
+    "librosa>=0.10",
+    "soundfile>=0.12",
+    "pyyaml>=6.0",
+    "tqdm>=4.65",
+    "torch>=2.7,<2.8",
+    "torchaudio>=2.7,<2.8",
+    "coremltools>=9,<10",
+    "wandb>=0.16",
+]
+
+[dependency-groups]
+dev = ["pytest>=7.4", "pytest-cov>=4.1", "ruff>=0.4"]
+notebook = ["ipykernel>=6.29", "jupyter>=1.0"]
+
+[tool.uv]
+package = false
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
