@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# commit-msg — 커밋 메시지에 AI 흔적(Co-Authored-By: Claude/GPT/Codex, Generated with …)이 있으면 막는다.
+# 사람 계정만 contributor 로 남기기 위한 불변식(글로벌 CLAUDE.md §8). --no-verify 로 우회하지 않는다.
+if grep -iqE 'co-authored-by:.*(claude|anthropic|gpt|openai|codex|gemini)|generated with \[?claude|🤖 generated' "$1"; then
+  echo "[commit-msg] AI 흔적이 있는 커밋 메시지는 막습니다 — 해당 줄을 지우고 다시 커밋하세요." >&2
+  exit 1
+fi
+email=$(git config user.email)
+if [ "$email" != "219957865+taeeho@users.noreply.github.com" ]; then
+  echo "[commit-msg] user.email 이 사용자 noreply 가 아닙니다: $email" >&2
+  echo "  git config user.name taeeho && git config user.email 219957865+taeeho@users.noreply.github.com" >&2
+  exit 1
+fi
+exit 0

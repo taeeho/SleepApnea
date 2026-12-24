@@ -1,0 +1,54 @@
+#!/bin/bash
+# 음성·건강 데이터 커밋 차단. SKIP_SECRETS 로도 우회되지 않게 맨 앞에 둔다.
+# -z: 한글·따옴표가 든 파일명을 git 이 따옴표로 감싸면 확장자 검사를 빠져나간다.
+HEALTH=$(git diff --cached --name-only -z --diff-filter=ACMR | tr '\0' '\n' \
+         | grep -iE '\.(wav|m4a|caf|mp3|flac|aac|edf|rml|npz|npy|db|sqlite[^/.]*)$|(^|/)data/(raw|processed|interim)/')
+if [ "${1:-}" != "--scan" ] && [ -n "$HEALTH" ]; then
+  echo "커밋 차단: 음성·건강 데이터 파일 —"
+  echo "$HEALTH" | head -10
+  exit 1
+fi
+
+# 비밀정보 커밋 차단. 우회: SKIP_SECRETS=1 git commit ...
+[ "$SKIP_SECRETS" = "1" ] && exit 0
+
+Q="\"'"   # 따옴표 두 종류
+# 고정 형태 토큰
+TOKENS='AKIA[0-9A-Z]{16}|gh[posur]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY'
+# key=value 형태. 따옴표 있든 없든 잡는다 (YAML `api_key: abc123` 포함).
+KEYS='(password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token)'
+ASSIGN="${KEYS}[[:space:]]*[:=][[:space:]]*[${Q}]?[A-Za-z0-9_./+-]{8,}"
+# 접속 문자열의 userinfo 자격증명 (scheme, 사용자, 비밀번호, 호스트 형태)
+URLCRED='[a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#[:space:]@]+:[^/?#[:space:]@]{6,}@'
+PATTERNS="${TOKENS}|${ASSIGN}|${URLCRED}"
+
+# 값 자리가 '리터럴'이 아니라 '조회 코드'인 줄은 제외한다.
+# `token = os.environ.get("X")` 는 비밀을 하드코딩하지 않는 **올바른** 방식이므로 막으면 안 된다.
+# 주의: 내용으로 켜고 끄는 마커(allowlist pragma)와 다르다 — 여기 적힌 건 고정된 코드 관용구뿐.
+SAFE='os\.environ|process\.env|import\.meta\.env|Deno\.env|System\.getenv|getenv\(|ENV\[|\$\{|\$\(|os\.getenv|dotenv|secrets\.[A-Z]'
+
+# 검사 전용 모드: pre-commit --scan <파일> — 주어진 파일 내용을 검사한다 (selftest용)
+if [ "${1:-}" = "--scan" ]; then
+  grep -vEi "$SAFE" "$2" | grep -nEi "$PATTERNS" && exit 1
+  exit 0
+fi
+
+# 스테이징된 추가 라인만 검사.
+# 예외 마커(allowlist pragma)는 의도적으로 두지 않는다 — 내용으로 스캐너를 끌 수 있으면
+# 그게 곧 구멍이다. 테스트 픽스처는 selftest.sh에서 런타임에 조립해 회피한다.
+HITS=$(git diff --cached --diff-filter=ACM | grep -E '^\+' | grep -vE '^\+\+\+' \
+       | grep -vEi "$SAFE" | grep -nEi "$PATTERNS")
+if [ -n "$HITS" ]; then
+  echo "커밋 차단: 비밀정보 패턴 감지 —"
+  echo "$HITS" | head -10
+  echo "오탐이면 SKIP_SECRETS=1 로 우회."
+  exit 1
+fi
+
+# .env 류 파일 자체 차단
+STAGED_ENV=$(git diff --cached --name-only | grep -E '(^|/)\.env(\..+)?$')
+if [ -n "$STAGED_ENV" ]; then
+  echo "커밋 차단: .env 파일 스테이징됨 — $STAGED_ENV"
+  exit 1
+fi
+exit 0

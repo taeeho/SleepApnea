@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# pre-push — AGENTS.md 가 적어 둔 불변식을 훅으로 강제한다 (2026-09-28, 문서만 있고 검사가 없던 것).
+#  1. Codex 등 에이전트(write 모드)의 직접 push 차단.
+#  2. push 되는 커밋의 author/committer 가 사용자 계정(taeeho noreply)뿐인지.
+#  3. 커밋 메시지에 AI 흔적(Co-Authored-By: Claude/GPT/Codex, Generated with …)이 없는지.
+#  4. push 되는 diff 에 비밀값 패턴(키움 appkey/secret, Discord 토큰, 개인키, .env 파일)이 없는지.
+# 어느 하나라도 걸리면 push 를 막는다. 훅은 --no-verify 로 건너뛸 수 있으므로, 그 옵션은 쓰지 않는다
+# (글로벌 규칙 · AGENTS.md).
+set -u
+if [ -n "${CODEX_SANDBOX:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${CODEX_CI:-}" ]; then
+  echo "[pre-push] 에이전트(Codex)의 push가 차단되었습니다. 터미널에서 직접 실행하세요: git push" >&2
+  exit 1
+fi
+
+ALLOWED_EMAIL="219957865+taeeho@users.noreply.github.com"
+ZERO=0000000000000000000000000000000000000000
+fail=0
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$ZERO" ] && continue                     # 브랜치 삭제
+  if [ "$remote_sha" = "$ZERO" ]; then
+    range="$local_sha --not --remotes"                        # 새 브랜치: 원격에 없는 커밋만
+  else
+    range="$remote_sha..$local_sha"
+  fi
+
+  bad_ident=$(git log --format='%h %ae|%ce' $range | awk -F'[ |]' -v ok="$ALLOWED_EMAIL" '$2!=ok || $3!=ok')
+  if [ -n "$bad_ident" ]; then
+    echo "[pre-push] 사용자 계정이 아닌 author/committer 커밋:" >&2; echo "$bad_ident" >&2; fail=1
+  fi
+
+  bad_msg=$(git log --format='%h %B' $range | grep -inE 'co-authored-by:.*(claude|anthropic|gpt|openai|codex)|generated with \[?claude|🤖 generated' || true)
+  if [ -n "$bad_msg" ]; then
+    echo "[pre-push] 커밋 메시지에 AI 흔적:" >&2; echo "$bad_msg" >&2; fail=1
+  fi
+
+  if [ "$remote_sha" = "$ZERO" ]; then
+    base=$(git merge-base "$local_sha" origin/main 2>/dev/null || true)
+  else
+    base=$remote_sha
+  fi
+  if [ -n "$base" ]; then
+    env_files=$(git diff --name-only "$base" "$local_sha" | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$' || true)
+    if [ -n "$env_files" ]; then
+      echo "[pre-push] .env 파일이 push 에 포함됨: $env_files" >&2; fail=1
+    fi
+    secrets=$(git diff "$base" "$local_sha" -- . ':!*.md' ':!tests/*' | grep -E '^\+' | grep -nE -e \
+      '-----BEGIN [A-Z ]*PRIVATE KEY-----|[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|(KIWOOM_APP_(KEY|SECRET)|DISCORD_BOT_TOKEN|WALLGA_API_TOKEN)=[A-Za-z0-9+/_-]{12,}' || true)
+    if [ -n "$secrets" ]; then
+      echo "[pre-push] 비밀값으로 보이는 추가 라인:" >&2; echo "$secrets" | cut -c1-120 >&2; fail=1
+    fi
+  fi
+done
+
+[ "$fail" -eq 0 ] || { echo "[pre-push] push 중단. 원인을 고친 뒤 다시 push 하세요." >&2; exit 1; }
+exit 0
