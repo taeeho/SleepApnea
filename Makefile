@@ -2,7 +2,7 @@
 
 setup:
 	git config core.hooksPath .githooks
-	cd training && uv sync
+	cd training && uv sync --inexact
 
 test:
 	cd training && uv run pytest
